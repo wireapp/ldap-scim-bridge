@@ -9,6 +9,15 @@ per-commit changes are in the [GitHub releases][2].
 The cabal file holds the base version of the next release (`6.0.0` for
 `6.0.0-rc.1` too): cabal versions cannot carry a pre-release suffix.
 
+## 7.0.0
+
+See [publication/release-note.md](publication/release-note.md).
+
+- Breaking: send SCIM `roles` as RFC 7643 objects (`[{"value": "member"}]`)
+  instead of bare strings, and read both forms back, following hscim. With a
+  `roles` mapping, the bridge needs wire-server 5.35.0 or later.
+- Build with GHC 9.10.3 against the hscim of current wire-server.
+
 ## 6.0.0
 
 The bridge itself is unchanged since 0.10.4; this release changes how it is
