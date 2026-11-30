@@ -21,8 +21,18 @@ set -o pipefail
 set -o errexit
 cd "$( dirname "${BASH_SOURCE[0]}" )"/../../
 
-export BRIDGE_CONF1=./examples/wire-server/conf1.yaml
-export BRIDGE_CONF2=./examples/wire-server/conf2.yaml
+# Scratch dir for slapd and the bridge configs (with the fresh SCIM token
+# and $LDAP_PORT); the files under examples/ stay untouched.
+WORKDIR=$(mktemp -d)
+export BRIDGE_CONF1=conf1.yaml
+export BRIDGE_CONF2=conf2.yaml
+# Unset: `cabal run`.  Set to test an image, e.g.
+# LSB_IMAGE=quay.io/wire/ldap-scim-bridge:7.0.0-rc.1
+export LSB_IMAGE="${LSB_IMAGE:-}"
+# slapd runs as the current user, so not on 389.
+export LDAP_PORT="${LDAP_PORT:=3890}"
+# Not `localhost`: slapd binds every address it resolves to, and fails on duplicates.
+export LDAP_URL="ldap://127.0.0.1:${LDAP_PORT}"
 export WIRE_USERID
 export WIRE_TEAMID
 export SCIM_TOKEN
@@ -34,32 +44,60 @@ export SPAR_URL=http://localhost:8088
 export BRIG_URL=http://localhost:8082
 export GALLEY_URL=http://localhost:8085
 
-# FUTUREWORK: install ldap with nix (https://nixos.wiki/wiki/OpenLDAP) or docker
-function install() {
-  sudo apt-get install ldapscripts ldap-utils slapd
+# A fresh, empty OpenLDAP from nixpkgs for every run, stopped on exit.
+function start_slapd() {
+  OPENLDAP=$(nix build --no-link --print-out-paths 'nixpkgs#openldap^out')
+  mkdir "$WORKDIR/ldap-data"
+  cat >"$WORKDIR/slapd.conf" <<EOF
+include $OPENLDAP/etc/schema/core.schema
+include $OPENLDAP/etc/schema/cosine.schema
+include $OPENLDAP/etc/schema/inetorgperson.schema
+include $OPENLDAP/etc/schema/nis.schema
+database mdb
+suffix "dc=nodomain"
+rootdn "cn=admin,dc=nodomain"
+rootpw geheim
+directory $WORKDIR/ldap-data
+EOF
+  # -d keeps slapd in the foreground and logging to a file, not to syslog.
+  "$OPENLDAP/libexec/slapd" -d stats -f "$WORKDIR/slapd.conf" -h "$LDAP_URL" >"$WORKDIR/slapd.log" 2>&1 &
+  SLAPD_PID=$!
+  trap 'kill "$SLAPD_PID" 2>/dev/null || true' EXIT
+  for _ in $(seq 50); do
+    ldap ldapwhoami >/dev/null 2>&1 && break
+    sleep 0.2
+  done
+  ldap ldapwhoami || { cat "$WORKDIR/slapd.log"; false; }
+  ldap ldapadd <<EOF
+dn: dc=nodomain
+objectClass: dcObject
+objectClass: organization
+dc: nodomain
+o: nodomain
+EOF
 }
 
-function clear() {
-  # TODO: sometimes we want to know if this fails, but only if it's
-  # other errors than "already exists".  or maybe we can test for
-  # existence before we attemp to delete, and then fail on all
-  # remaining errors?
-  sudo ldapdelete -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// "cn=notcreated,ou=NoPeople,dc=nodomain" || true
-  sudo ldapdelete -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// "cn=notcreated,ou=DeletedPeople,dc=nodomain" || true
-  sudo ldapdelete -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// "cn=uses123email,ou=People,dc=nodomain" || true
-  sudo ldapdelete -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// "cn=uses123email,ou=DeletedPeople,dc=nodomain" || true
-  sudo ldapdelete -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// "ou=People,dc=nodomain" || true
-  sudo ldapdelete -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// "ou=DeletedPeople,dc=nodomain" || true
-  sudo ldapdelete -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// "ou=NoPeople,dc=nodomain" || true
+function ldap() {
+  "$OPENLDAP/bin/$1" -x -D "cn=admin,dc=nodomain" -w geheim -H "$LDAP_URL" "${@:2}"
 }
 
 function scaffolding1() {
-  sudo ldapadd -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// -f ./ldif/dirs.ldif
-  sudo ldapadd -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// -f ./ldif/new_users.ldif
+  ldap ldapadd -f ./ldif/dirs.ldif
+  ldap ldapadd -f ./ldif/new_users.ldif
 }
 
 function scaffolding2() {
-  sudo ldapadd -D "cn=admin,dc=nodomain" -w geheim -H ldapi:/// -f ./ldif/deleted_users.ldif
+  ldap ldapadd -f ./ldif/deleted_users.ldif
+}
+
+function run_bridge() {
+  if [ -n "$LSB_IMAGE" ]; then
+    docker run --rm --network=host \
+      --mount type=bind,src="$WORKDIR",target=/mnt \
+      "$LSB_IMAGE" ldap-scim-bridge "/mnt/$1"
+  else
+    cabal run ldap-scim-bridge "$WORKDIR/$1"
+  fi
 }
 
 function scaffolding_spar() {
@@ -98,8 +136,11 @@ function scaffolding_spar() {
     SCIM_TOKEN_ID=$(echo "$SCIM_TOKEN_FULL" | jq -r .info.id)
     SCIM_TOKEN=$(echo "$SCIM_TOKEN_FULL" | jq -r .token)
     ESCAPED_SCIM_TOKEN=$(echo "$SCIM_TOKEN" | sed 's/\+/\\\+/g;s_/_\\/_g;s/\=/\\=/g')
-    sed -i 's/^  token: \"Bearer .*$/  token: \"Bearer '"${ESCAPED_SCIM_TOKEN}"'"/' $BRIDGE_CONF1
-    sed -i 's/^  token: \"Bearer .*$/  token: \"Bearer '"${ESCAPED_SCIM_TOKEN}"'"/' $BRIDGE_CONF2
+    for conf in "$BRIDGE_CONF1" "$BRIDGE_CONF2"; do
+      sed -e 's/^  token: \"Bearer .*$/  token: \"Bearer '"${ESCAPED_SCIM_TOKEN}"'"/' \
+          -e "s/^  port: 389\$/  port: ${LDAP_PORT}/" \
+          "./examples/wire-server/$conf" >"$WORKDIR/$conf"
+    done
   else
     # no wire-server running?
     echo "start wire service by going to the wire-server directory and running:"
@@ -120,7 +161,7 @@ function assert_num_members() {
 # ----------------------------------------------------------------------
 # main
 
-clear
+start_slapd
 
 scaffolding_spar
 echo WIRE_USERID: "$WIRE_USERID"
@@ -128,11 +169,11 @@ echo WIRE_TEAMID: "$WIRE_TEAMID"
 echo SCIM_TOKEN: "$SCIM_TOKEN"
 
 scaffolding1
-sudo slapcat
-cabal run ldap-scim-bridge "$BRIDGE_CONF1"
+ldap ldapsearch -LLL -b dc=nodomain
+run_bridge "$BRIDGE_CONF1"
 assert_num_members 2 "user could not be created!"
 
 scaffolding2
-sudo slapcat
-cabal run ldap-scim-bridge "$BRIDGE_CONF2"
+ldap ldapsearch -LLL -b dc=nodomain
+run_bridge "$BRIDGE_CONF2"
 assert_num_members 1 "user could not be deleted!"
